@@ -10,7 +10,6 @@ passlib[bcrypt]==1.7.4
 python-multipart==0.0.6
 aiohttp==3.9.1
 redis==5.0.1
-aioredis==2.0.1
 celery==5.3.6
 flower==2.0.1
 httpx==0.26.0
@@ -20,3 +19,5 @@ numpy==1.26.3
 pillow==10.2.0
 python-dateutil==2.8.2
 email-validator==2.1.0
+pyotp==2.9.0
+bleach==6.1.0

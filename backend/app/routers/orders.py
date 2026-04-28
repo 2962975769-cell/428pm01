@@ -1,16 +1,24 @@
 from typing import Optional, List
-from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
+from datetime import datetime
+from fastapi import (
+    APIRouter, 
+    Depends, 
+    HTTPException, 
+    status, 
+    BackgroundTasks,
+    Request
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, and_, desc, func
 from sqlalchemy.orm import selectinload
 from decimal import Decimal
 import logging
+from contextlib import asynccontextmanager
 
-from app.database import get_async_db
+from app.database import get_async_db, AsyncSessionLocal
 from app.models import (
     Order, OrderItem, OrderStatus, OrderPayment, OrderLogistics, OrderAfterSales,
-    Cart, CartItem, Product, ProductSKU, Address, Coupon, CouponUsage,
+    Cart, CartItem, Product, ProductSKU, ProductStatus, Address, Coupon, CouponUsage,
     Point, PointTransaction, User
 )
 from app.schemas.order import (
@@ -27,34 +35,171 @@ from app.schemas.common import ResponseModel, PaginatedResponse, SuccessResponse
 from app.core.dependencies import get_current_active_user
 from app.core.security import generate_order_no
 from app.models.recommendation import UserBehavior
+from app.config import settings
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-async def record_order_behavior(db: AsyncSession, user_id: int, product_id: int, behavior_type: str):
-    behavior = UserBehavior(
-        user_id=user_id,
-        product_id=product_id,
-        behavior_type=behavior_type
-    )
-    db.add(behavior)
-    await db.commit()
+
+def get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+@asynccontextmanager
+async def get_db_context():
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            await session.close()
+
+
+async def record_order_behavior_background(
+    user_id: int, 
+    product_id: int, 
+    behavior_type: str
+):
+    async with get_db_context() as db:
+        try:
+            behavior = UserBehavior(
+                user_id=user_id,
+                product_id=product_id,
+                behavior_type=behavior_type
+            )
+            db.add(behavior)
+            logger.info(f"[AUDIT] 行为记录已保存: user_id={user_id}, product_id={product_id}, type={behavior_type}")
+        except Exception as e:
+            logger.error(f"[AUDIT] 行为记录保存失败: error={str(e)}", exc_info=True)
+
+
+async def deduct_stock_with_lock(
+    db: AsyncSession,
+    product_id: int,
+    sku_id: Optional[int],
+    quantity: int
+) -> tuple[bool, str]:
+    try:
+        if sku_id:
+            sku_result = await db.execute(
+                select(ProductSKU)
+                .where(ProductSKU.id == sku_id)
+                .with_for_update()
+            )
+            sku = sku_result.scalar_one_or_none()
+            
+            if not sku:
+                return False, f"SKU不存在: sku_id={sku_id}"
+            
+            if sku.stock_quantity < quantity:
+                return False, f"商品库存不足: sku_id={sku_id}, 剩余={sku.stock_quantity}, 需求={quantity}"
+            
+            await db.execute(
+                update(ProductSKU)
+                .where(
+                    and_(
+                        ProductSKU.id == sku_id,
+                        ProductSKU.stock_quantity >= quantity
+                    )
+                )
+                .values(
+                    stock_quantity=ProductSKU.stock_quantity - quantity
+                )
+            )
+        
+        product_result = await db.execute(
+            select(Product)
+            .where(Product.id == product_id)
+            .with_for_update()
+        )
+        product = product_result.scalar_one_or_none()
+        
+        if not product:
+            return False, f"商品不存在: product_id={product_id}"
+        
+        if product.stock_quantity < quantity:
+            return False, f"商品库存不足: product_id={product_id}, 剩余={product.stock_quantity}, 需求={quantity}"
+        
+        update_result = await db.execute(
+            update(Product)
+            .where(
+                and_(
+                    Product.id == product_id,
+                    Product.stock_quantity >= quantity
+                )
+            )
+            .values(
+                stock_quantity=Product.stock_quantity - quantity
+            )
+        )
+        
+        if update_result.rowcount == 0:
+            return False, f"库存扣减失败: product_id={product_id}"
+        
+        logger.info(f"[AUDIT] 库存扣减成功: product_id={product_id}, sku_id={sku_id}, quantity={quantity}")
+        return True, ""
+        
+    except Exception as e:
+        logger.error(f"[AUDIT] 库存扣减异常: error={str(e)}", exc_info=True)
+        return False, f"库存扣减异常: {str(e)}"
+
+
+async def restore_stock(
+    db: AsyncSession,
+    product_id: int,
+    sku_id: Optional[int],
+    quantity: int
+):
+    try:
+        if sku_id:
+            await db.execute(
+                update(ProductSKU)
+                .where(ProductSKU.id == sku_id)
+                .values(
+                    stock_quantity=ProductSKU.stock_quantity + quantity
+                )
+            )
+        
+        await db.execute(
+            update(Product)
+            .where(Product.id == product_id)
+            .values(
+                stock_quantity=Product.stock_quantity + quantity
+            )
+        )
+        
+        logger.info(f"[AUDIT] 库存恢复成功: product_id={product_id}, sku_id={sku_id}, quantity={quantity}")
+        
+    except Exception as e:
+        logger.error(f"[AUDIT] 库存恢复异常: error={str(e)}", exc_info=True)
+
 
 @router.post("/create", response_model=ResponseModel[OrderResponse])
 async def create_order(
-    request: CreateOrderRequest,
+    request: Request,
+    order_request: CreateOrderRequest,
     background_tasks: BackgroundTasks,
     current_user = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_async_db)
 ):
+    client_ip = get_client_ip(request)
+    logger.info(f"[AUDIT] 创建订单尝试: user_id={current_user.id}, ip={client_ip}")
+    
     cart_result = await db.execute(
-        select(Cart).options(
+        select(Cart)
+        .options(
             selectinload(Cart.items).options(
-                selectinload(CartItem.product),
-                selectinload(CartItem.sku_id)
+                selectinload(CartItem.product)
             )
-        ).where(Cart.user_id == current_user.id)
+        )
+        .where(Cart.user_id == current_user.id)
     )
     cart = cart_result.scalar_one_or_none()
     
@@ -73,24 +218,40 @@ async def create_order(
     
     for item in selected_items:
         product = item.product
-        if not product or product.status != "active":
+        if not product:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"商品 {item.product_id} 已下架"
+                detail=f"商品不存在: product_id={item.product_id}"
+            )
+        
+        if product.status != ProductStatus.ACTIVE:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"商品已下架: product_id={item.product_id}, status={product.status}"
             )
         
         if item.sku_id:
             sku_result = await db.execute(
-                select(ProductSKU).where(ProductSKU.id == item.sku_id)
+                select(ProductSKU)
+                .where(ProductSKU.id == item.sku_id)
+                .with_for_update()
             )
             sku = sku_result.scalar_one_or_none()
+            
             if sku and sku.stock_quantity < item.quantity:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"商品 {product.name} 库存不足"
                 )
         else:
-            if product.stock_quantity < item.quantity:
+            product_lock_result = await db.execute(
+                select(Product)
+                .where(Product.id == item.product_id)
+                .with_for_update()
+            )
+            product_locked = product_lock_result.scalar_one_or_none()
+            
+            if product_locked and product_locked.stock_quantity < item.quantity:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"商品 {product.name} 库存不足"
@@ -98,7 +259,7 @@ async def create_order(
     
     address_result = await db.execute(
         select(Address).where(
-            Address.id == request.address_id,
+            Address.id == order_request.address_id,
             Address.user_id == current_user.id
         )
     )
@@ -117,10 +278,11 @@ async def create_order(
     points_discount = Decimal(0)
     points_used = 0
     
-    if request.coupon_code:
+    coupon = None
+    if order_request.coupon_code:
         coupon_result = await db.execute(
             select(Coupon).where(
-                Coupon.coupon_code == request.coupon_code,
+                Coupon.coupon_code == order_request.coupon_code,
                 Coupon.status == "active"
             )
         )
@@ -141,17 +303,31 @@ async def create_order(
                 if coupon.max_discount_amount and coupon_discount > coupon.max_discount_amount:
                     coupon_discount = coupon.max_discount_amount
     
-    if request.use_points and current_user.points_balance > 0:
+    if order_request.use_points and current_user.points_balance > 0:
         point_rate = Decimal(100)
         max_points_usage = min(
             current_user.points_balance,
             int(subtotal * point_rate)
         )
-        points_used = min(max_points_usage, request.use_points) if request.use_points else max_points_usage
+        points_used = min(max_points_usage, order_request.use_points) if order_request.use_points else max_points_usage
         points_discount = Decimal(points_used) / point_rate
     
     total_amount = subtotal + shipping_fee - discount_amount - coupon_discount - points_discount
     total_amount = max(total_amount, Decimal(0))
+    
+    for item in selected_items:
+        success, error_msg = await deduct_stock_with_lock(
+            db,
+            item.product_id,
+            item.sku_id,
+            item.quantity
+        )
+        if not success:
+            logger.warning(f"[AUDIT] 库存扣减失败: user_id={current_user.id}, error={error_msg}")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=error_msg
+            )
     
     order_no = generate_order_no()
     
@@ -176,13 +352,14 @@ async def create_order(
             "detail": address.detail,
             "full_address": address.full_address
         },
-        shipping_method=request.shipping_method,
-        customer_notes=request.customer_notes,
+        shipping_method=order_request.shipping_method,
+        customer_notes=order_request.customer_notes,
         points_used=points_used
     )
     db.add(order)
     await db.flush()
     
+    order_items: List[OrderItem] = []
     for item in selected_items:
         product = item.product
         order_item = OrderItem(
@@ -198,23 +375,11 @@ async def create_order(
             image=product.main_image
         )
         db.add(order_item)
-        
-        if item.sku_id:
-            await db.execute(
-                update(ProductSKU).where(ProductSKU.id == item.sku_id).values(
-                    stock_quantity=ProductSKU.stock_quantity - item.quantity
-                )
-            )
-        
-        await db.execute(
-            update(Product).where(Product.id == item.product_id).values(
-                stock_quantity=Product.stock_quantity - item.quantity
-            )
-        )
+        order_items.append(order_item)
         
         background_tasks.add_task(
-            record_order_behavior,
-            db, current_user.id, item.product_id, "purchase"
+            record_order_behavior_background,
+            current_user.id, item.product_id, "purchase"
         )
     
     if points_used > 0:
@@ -234,7 +399,7 @@ async def create_order(
         
         current_user.points_balance -= points_used
     
-    if coupon_discount > 0 and request.coupon_code:
+    if coupon_discount > 0 and coupon:
         coupon_usage = CouponUsage(
             coupon_id=coupon.id,
             user_id=current_user.id,
@@ -263,12 +428,14 @@ async def create_order(
     items_result = await db.execute(
         select(OrderItem).where(OrderItem.order_id == order.id)
     )
-    order_items = items_result.scalars().all()
+    order_items_loaded = items_result.scalars().all()
     
     order_response = OrderResponse(
         **OrderResponse.model_validate(order).model_dump(),
-        items=[OrderItemResponse.model_validate(item) for item in order_items]
+        items=[OrderItemResponse.model_validate(item) for item in order_items_loaded]
     )
+    
+    logger.info(f"[AUDIT] 订单创建成功: user_id={current_user.id}, order_id={order.id}, order_no={order_no}, total_amount={total_amount}, ip={client_ip}")
     
     return ResponseModel(
         success=True,
@@ -276,6 +443,7 @@ async def create_order(
         message="订单创建成功",
         data=order_response
     )
+
 
 @router.get("/", response_model=PaginatedResponse[OrderListResponse])
 async def get_orders(
@@ -287,7 +455,11 @@ async def get_orders(
     query = select(Order).where(Order.user_id == current_user.id)
     
     if status:
-        query = query.where(Order.status == status)
+        try:
+            order_status = OrderStatus(status)
+            query = query.where(Order.status == order_status)
+        except ValueError:
+            pass
     
     count_query = select(func.count()).select_from(query.subquery())
     total_result = await db.execute(count_query)
@@ -324,6 +496,7 @@ async def get_orders(
         page_size=pagination.page_size,
         total_pages=total_pages
     )
+
 
 @router.get("/{order_id}", response_model=ResponseModel[OrderResponse])
 async def get_order(
@@ -363,13 +536,17 @@ async def get_order(
         data=order_response
     )
 
+
 @router.post("/{order_id}/cancel", response_model=ResponseModel[SuccessResponse])
 async def cancel_order(
+    request: Request,
     order_id: int,
     cancel_reason: Optional[str] = None,
     current_user = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_async_db)
 ):
+    client_ip = get_client_ip(request)
+    
     result = await db.execute(
         select(Order).options(
             selectinload(Order.items)
@@ -397,17 +574,11 @@ async def cancel_order(
     order.cancel_reason = cancel_reason
     
     for item in order.items:
-        if item.sku_id:
-            await db.execute(
-                update(ProductSKU).where(ProductSKU.id == item.sku_id).values(
-                    stock_quantity=ProductSKU.stock_quantity + item.quantity
-                )
-            )
-        
-        await db.execute(
-            update(Product).where(Product.id == item.product_id).values(
-                stock_quantity=Product.stock_quantity + item.quantity
-            )
+        await restore_stock(
+            db,
+            item.product_id,
+            item.sku_id,
+            item.quantity
         )
     
     if order.points_used > 0:
@@ -429,6 +600,8 @@ async def cancel_order(
     
     await db.commit()
     
+    logger.info(f"[AUDIT] 订单取消成功: user_id={current_user.id}, order_id={order.id}, order_no={order.order_no}, ip={client_ip}")
+    
     return ResponseModel(
         success=True,
         code=200,
@@ -436,12 +609,16 @@ async def cancel_order(
         data=SuccessResponse()
     )
 
+
 @router.post("/{order_id}/confirm", response_model=ResponseModel[SuccessResponse])
 async def confirm_order_receipt(
+    request: Request,
     order_id: int,
     current_user = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_async_db)
 ):
+    client_ip = get_client_ip(request)
+    
     result = await db.execute(
         select(Order).where(
             Order.id == order_id,
@@ -486,6 +663,8 @@ async def confirm_order_receipt(
     
     await db.commit()
     
+    logger.info(f"[AUDIT] 订单确认收货成功: user_id={current_user.id}, order_id={order.id}, order_no={order.order_no}, ip={client_ip}")
+    
     return ResponseModel(
         success=True,
         code=200,
@@ -493,13 +672,17 @@ async def confirm_order_receipt(
         data=SuccessResponse()
     )
 
+
 @router.post("/{order_id}/after-sales", response_model=ResponseModel[AfterSalesResponse])
 async def create_after_sales(
+    request: Request,
     order_id: int,
-    request: AfterSalesRequest,
+    after_sales_request: AfterSalesRequest,
     current_user = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_async_db)
 ):
+    client_ip = get_client_ip(request)
+    
     order_result = await db.execute(
         select(Order).options(
             selectinload(Order.items)
@@ -523,9 +706,9 @@ async def create_after_sales(
         )
     
     order_item = None
-    if request.order_item_id:
+    if after_sales_request.order_item_id:
         for item in order.items:
-            if item.id == request.order_item_id:
+            if item.id == after_sales_request.order_item_id:
                 order_item = item
                 break
         
@@ -535,25 +718,25 @@ async def create_after_sales(
                 detail="订单商品不存在"
             )
     
-    refund_amount = request.refund_amount
+    refund_amount = after_sales_request.refund_amount
     if order_item:
-        if request.quantity > order_item.quantity:
+        if after_sales_request.quantity > order_item.quantity:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="申请数量超过购买数量"
             )
-        refund_amount = order_item.unit_price * request.quantity
+        refund_amount = order_item.unit_price * after_sales_request.quantity
     
     after_sales = OrderAfterSales(
         order_id=order.id,
         order_item_id=order_item.id if order_item else None,
         after_sales_no=generate_order_no("AS"),
-        type=request.type,
-        reason=request.reason,
-        description=request.description,
-        quantity=request.quantity,
+        type=after_sales_request.type,
+        reason=after_sales_request.reason,
+        description=after_sales_request.description,
+        quantity=after_sales_request.quantity,
         refund_amount=refund_amount,
-        images=request.images or [],
+        images=after_sales_request.images or [],
         status="pending"
     )
     db.add(after_sales)
@@ -563,12 +746,15 @@ async def create_after_sales(
     await db.commit()
     await db.refresh(after_sales)
     
+    logger.info(f"[AUDIT] 售后申请已提交: user_id={current_user.id}, order_id={order.id}, after_sales_id={after_sales.id}, ip={client_ip}")
+    
     return ResponseModel(
         success=True,
         code=200,
         message="售后申请已提交",
         data=AfterSalesResponse.model_validate(after_sales)
     )
+
 
 @router.get("/{order_id}/logistics", response_model=ResponseModel[OrderLogisticsResponse])
 async def get_order_logistics(

@@ -1,12 +1,13 @@
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError, HTTPException
 from contextlib import asynccontextmanager
 import logging
 import sys
+import traceback
 
 from app.config import settings
-from app.database import Base, async_engine
 from app.routers import (
     auth, 
     users, 
@@ -35,18 +36,26 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with async_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    logger.info(f"{settings.APP_NAME} 启动成功，版本: {settings.APP_VERSION}")
+    if settings.DEBUG:
+        logger.warning(f"[AUDIT] 运行在开发模式，DEBUG={settings.DEBUG}")
+    else:
+        logger.info(f"[AUDIT] 运行在生产模式，DEBUG={settings.DEBUG}")
+    
+    logger.info(f"[AUDIT] {settings.APP_NAME} 启动成功，版本: {settings.APP_VERSION}")
     yield
-    logger.info("应用关闭中...")
+    logger.info("[AUDIT] 应用关闭中...")
+
 
 app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
-    lifespan=lifespan
+    lifespan=lifespan,
+    openapi_url="/openapi.json" if settings.DEBUG else None,
+    docs_url="/docs" if settings.DEBUG else None,
+    redoc_url="/redoc" if settings.DEBUG else None,
 )
 
 app.add_middleware(
@@ -57,13 +66,69 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    errors = exc.errors()
+    logger.warning(f"[AUDIT] 请求验证失败: path={request.url.path}, errors={errors}")
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        content={
+            "success": False,
+            "code": 422,
+            "message": "请求参数验证失败",
+            "errors": errors,
+            "timestamp": datetime.utcnow().isoformat() if "datetime" in dir() else None
+        }
+    )
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    logger.warning(
+        f"[AUDIT] HTTP异常: path={request.url.path}, "
+        f"status_code={exc.status_code}, detail={exc.detail}"
+    )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "success": False,
+            "code": exc.status_code,
+            "message": str(exc.detail),
+            "timestamp": None
+        }
+    )
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    logger.error(f"未处理的异常: {str(exc)}", exc_info=True)
+    logger.error(
+        f"[AUDIT] 未处理的异常: path={request.url.path}, error={str(exc)}",
+        exc_info=True
+    )
+    
+    if settings.DEBUG:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "code": 500,
+                "message": str(exc),
+                "traceback": traceback.format_exc(),
+                "timestamp": None
+            }
+        )
+    
     return JSONResponse(
         status_code=500,
-        content={"detail": "服务器内部错误"}
+        content={
+            "success": False,
+            "code": 500,
+            "message": "服务器内部错误",
+            "timestamp": None
+        }
     )
+
 
 app.include_router(auth.router, prefix="/api/auth", tags=["认证"])
 app.include_router(users.router, prefix="/api/users", tags=["用户"])
@@ -85,18 +150,25 @@ app.include_router(admin_reports.router, prefix="/api/admin/reports", tags=["管
 app.include_router(admin_marketing.router, prefix="/api/admin/marketing", tags=["管理后台-营销"])
 app.include_router(admin_risk.router, prefix="/api/admin/risk", tags=["管理后台-风控"])
 
+
 @app.get("/")
 async def root():
     return {
         "name": settings.APP_NAME,
         "version": settings.APP_VERSION,
-        "status": "running"
+        "status": "running",
+        "debug": settings.DEBUG
     }
+
 
 @app.get("/health")
 async def health_check():
     return {"status": "healthy"}
 
+
+from fastapi import status
+from datetime import datetime
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=settings.DEBUG)
